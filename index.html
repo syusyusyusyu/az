@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AZ-700 ネットワーク ハンズオン</title>
+<meta name="claude:search" content="Azure のネットワーク構築を az CLI 風のターミナルで練習できる AZ-700 学習用シミュレーター。VNet・サブネット・NSG・ピアリング・UDR・Azure Firewall・プライベート DNS・NAT Gateway・Bastion・VPN Gateway・Load Balancer・Application Gateway を作り、構成図と接続テストで結果を確かめる。9 本のハンズオン ラボ、自由に試せるサンドボックス、練習問題、要点の早見表がある。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+JP:wght@400;500;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#labs" aria-label="ホーム">
+    <svg viewBox="0 0 40 40" width="34" height="34" aria-hidden="true"><path d="M20 3l14 8v18l-14 8-14-8V11z" fill="none" stroke="currentColor" stroke-width="2.4"/><circle cx="20" cy="13" r="3.4" fill="currentColor"/><circle cx="12" cy="25" r="3.4" fill="currentColor"/><circle cx="28" cy="25" r="3.4" fill="currentColor"/><path d="M20 13L12 25H28Z" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>
+    <span><b>Azure ネットワーク ハンズオン</b><small>AZ-700 対策 · az CLI シミュレーター</small></span>
+  </a>
+  <nav class="nav" aria-label="メイン">
+    <a href="#labs" data-nav="labs">ラボ</a>
+    <a href="#sandbox" data-nav="sandbox">サンドボックス</a>
+    <a href="#quiz" data-nav="quiz">練習問題</a>
+    <a href="#reference" data-nav="reference">早見表</a>
+  </nav>
+</header>
+
+<main>
+  <div id="ws" class="ws">
+    <aside id="side" class="side" aria-live="polite"></aside>
+    <section class="work" aria-label="作業エリア">
+      <div class="wtabs" role="tablist">
+        <button role="tab" data-tab="topo" aria-selected="true">構成図</button>
+        <button role="tab" data-tab="res" aria-selected="false">リソース</button>
+        <button role="tab" data-tab="script" aria-selected="false">実環境用スクリプト</button>
+        <span class="envname" id="envname"></span>
+      </div>
+      <div class="pane" id="pane-topo"></div>
+      <div class="pane doc" id="pane-res" hidden></div>
+      <div class="pane doc" id="pane-script" hidden></div>
+      <div class="term" id="term">
+        <div class="tbar"><span>Cloud Shell (シミュレーション)</span><span class="tact"><button id="tclear" type="button">表示をクリア</button><button id="treset" type="button">環境をリセット</button></span></div>
+        <div class="tout" id="tout" role="log" aria-live="polite"></div>
+        <form class="tin" id="tform" autocomplete="off"><label for="tcmd" class="ps">$</label><input id="tcmd" spellcheck="false" autocapitalize="off" placeholder="az コマンドを入力 (help で一覧、Tab で補完)"><button type="submit">実行</button></form>
+      </div>
+    </section>
+  </div>
+
+  <section id="quiz" class="page" hidden></section>
+
+  <section id="reference" class="page" hidden>
+    <div class="doc ref">
+      <h1>AZ-700 早見表</h1>
+      <p class="lead">試験とラボで繰り返し出てくる数字と使い分けを 1 ページにまとめました。</p>
+      <nav class="scroll toc"><a href="#reference" data-jump="r-sub">専用サブネット</a><a href="#reference" data-jump="r-route">ルーティング</a><a href="#reference" data-jump="r-nsg">NSG</a><a href="#reference" data-jump="r-lb">負荷分散</a><a href="#reference" data-jump="r-hyb">ハイブリッド</a><a href="#reference" data-jump="r-priv">プライベート アクセス</a></nav>
+
+      <h2 id="r-sub">専用サブネットの名前とサイズ</h2>
+      <div class="scroll"><table class="stack">
+        <thead><tr><th>サブネット名</th><th>用途</th><th>サイズ</th><th>注意点</th></tr></thead>
+        <tbody>
+          <tr><td><code>GatewaySubnet</code></td><td>VPN / ExpressRoute ゲートウェイ</td><td>最小 /29、/27 以上推奨</td><td>NSG はサポート外。ほかのリソースを置かない</td></tr>
+          <tr><td><code>AzureFirewallSubnet</code></td><td>Azure Firewall</td><td>/26</td><td>NSG 不可。強制トンネリング時は管理用サブネットも必要</td></tr>
+          <tr><td><code>AzureFirewallManagementSubnet</code></td><td>Firewall 管理トラフィック</td><td>/26</td><td>強制トンネリング・Basic SKU で必要</td></tr>
+          <tr><td><code>AzureBastionSubnet</code></td><td>Azure Bastion</td><td>/26 以上</td><td>ルート テーブル不可。NSG は必須規則つきで可</td></tr>
+          <tr><td><code>RouteServerSubnet</code></td><td>Azure Route Server</td><td>/26 以上</td><td>NVA と BGP でルートを交換</td></tr>
+          <tr><td>任意の名前</td><td>Application Gateway v2</td><td>/24 推奨</td><td>App Gateway 専用 (ほかのリソースと共存不可)</td></tr>
+        </tbody>
+      </table></div>
+      <p>どのサブネットでも、先頭 4 アドレス (ネットワーク・既定のゲートウェイ・DNS 用 2 つ) と最後の 1 アドレスの計 5 つが予約されます。</p>
+
+      <h2 id="r-route">ルートの選ばれ方</h2>
+      <ol class="flow">
+        <li><b>最長一致</b> — 宛先に一致するルートのうち、プレフィックスが最も長いものが選ばれる。</li>
+        <li><b>同じプレフィックスなら</b> UDR &gt; BGP (ゲートウェイ) &gt; システム ルート。</li>
+        <li>システム ルート: VNet 内 = VnetLocal、ピアリング先 = VNetPeering、0.0.0.0/0 = Internet、10/8・172.16/12・192.168/16・100.64/10 = None。</li>
+        <li>次ホップの種類: VirtualAppliance (IP 指定)、VirtualNetworkGateway、VnetLocal、Internet、None。</li>
+        <li>ルート テーブルで「ゲートウェイのルートを伝達する」を無効にすると、BGP で学習したルートがそのサブネットに入らない。</li>
+      </ol>
+
+      <h2 id="r-nsg">NSG の既定の規則</h2>
+      <div class="scroll"><table class="stack">
+        <thead><tr><th>方向</th><th>名前</th><th class="num">優先度</th><th>送信元 → 宛先</th><th>アクション</th></tr></thead>
+        <tbody>
+          <tr><td>受信</td><td>AllowVnetInBound</td><td class="num">65000</td><td>VirtualNetwork → VirtualNetwork</td><td>許可</td></tr>
+          <tr><td>受信</td><td>AllowAzureLoadBalancerInBound</td><td class="num">65001</td><td>AzureLoadBalancer → 任意</td><td>許可</td></tr>
+          <tr><td>受信</td><td>DenyAllInBound</td><td class="num">65500</td><td>任意 → 任意</td><td>拒否</td></tr>
+          <tr><td>送信</td><td>AllowVnetOutBound</td><td class="num">65000</td><td>VirtualNetwork → VirtualNetwork</td><td>許可</td></tr>
+          <tr><td>送信</td><td>AllowInternetOutBound</td><td class="num">65001</td><td>任意 → Internet</td><td>許可</td></tr>
+          <tr><td>送信</td><td>DenyAllOutBound</td><td class="num">65500</td><td>任意 → 任意</td><td>拒否</td></tr>
+        </tbody>
+      </table></div>
+      <p>カスタム規則は優先度 100〜4096。受信はサブネット → NIC、送信は NIC → サブネットの順に評価。VirtualNetwork タグには VNet のアドレス空間、ピアリング先、オンプレミス (ゲートウェイ経由)、UDR のプレフィックスが含まれます。</p>
+
+      <h2 id="r-lb">負荷分散サービスの使い分け</h2>
+      <div class="scroll"><table class="stack">
+        <thead><tr><th>サービス</th><th>レイヤー</th><th>範囲</th><th>向いている用途</th></tr></thead>
+        <tbody>
+          <tr><td>Azure Load Balancer</td><td>L4 (TCP/UDP)</td><td>リージョン (グローバル層あり)</td><td>VM の負荷分散、HA ポートでの NVA 冗長化、送信規則</td></tr>
+          <tr><td>Application Gateway</td><td>L7 (HTTP/S)</td><td>リージョン</td><td>パス ベース ルーティング、TLS 終端、WAF</td></tr>
+          <tr><td>Azure Front Door</td><td>L7 (HTTP/S)</td><td>グローバル</td><td>エッジでの高速化・キャッシュ、WAF、グローバル フェールオーバー</td></tr>
+          <tr><td>Traffic Manager</td><td>DNS</td><td>グローバル</td><td>優先順位・重み付け・地理的ルーティング (データ パスに入らない)</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2 id="r-hyb">ハイブリッド接続</h2>
+      <div class="scroll"><table class="stack">
+        <thead><tr><th>方式</th><th>特徴</th><th>覚えておくこと</th></tr></thead>
+        <tbody>
+          <tr><td>サイト間 VPN</td><td>インターネット経由の IPsec/IKE</td><td>RouteBased 推奨。既定 ASN 65515。アクティブ/アクティブ構成可</td></tr>
+          <tr><td>ポイント対サイト VPN</td><td>個々のクライアントから接続</td><td>RouteBased が必要。認証は証明書・Microsoft Entra ID・RADIUS</td></tr>
+          <tr><td>ExpressRoute</td><td>専用線 (インターネットを通らない)</td><td>プライベート ピアリング = VNet、Microsoft ピアリング = Microsoft 365 等。Global Reach で拠点間接続</td></tr>
+          <tr><td>Virtual WAN</td><td>マネージドなハブで任意対任意の接続</td><td>Basic はサイト間 VPN のみ。VNet・ER・P2S・ハブ間転送は Standard</td></tr>
+        </tbody>
+      </table></div>
+
+      <h2 id="r-priv">プライベート アクセスと送信接続</h2>
+      <div class="scroll"><table class="stack">
+        <thead><tr><th>機能</th><th>しくみ</th><th>ポイント</th></tr></thead>
+        <tbody>
+          <tr><td>プライベート エンドポイント</td><td>PaaS に VNet 内のプライベート IP を割り当て</td><td>ピアリング先・オンプレミスからも使える。privatelink.* の DNS ゾーンが必要</td></tr>
+          <tr><td>サービス エンドポイント</td><td>サブネットから PaaS への経路を最適化</td><td>PaaS 側はパブリック IP のまま。そのサブネットからのみ</td></tr>
+          <tr><td>NAT Gateway</td><td>サブネット単位の送信 SNAT</td><td>パブリック IP 最大 16、IP あたり 64,512 ポート。送信で最優先</td></tr>
+          <tr><td>Azure Bastion</td><td>ブラウザー / ネイティブ クライアントで RDP・SSH</td><td>VM にパブリック IP 不要。ネイティブ クライアントは Standard 以上</td></tr>
+          <tr><td>DNS Private Resolver</td><td>受信 / 送信エンドポイント</td><td>オンプレミス ⇄ Azure プライベート DNS の条件付き転送</td></tr>
+        </tbody>
+      </table></div>
+    </div>
+  </section>
+</main>
+
+<div id="modal" class="modal" hidden><div class="mbox" role="dialog" aria-modal="true" aria-labelledby="mtitle"><h3 id="mtitle"></h3><p id="mtext"></p><div class="mact"><button id="mno" type="button" class="ghost">キャンセル</button><button id="myes" type="button">実行する</button></div></div></div>
+<div id="toast" class="toast" role="status" hidden></div>
+
+<script src="js/sim.js"></script>
+<script src="js/labs.js"></script>
+<script src="js/quiz.js"></script>
+<script src="js/topo.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
