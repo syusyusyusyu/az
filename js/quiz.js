@@ -1,0 +1,38 @@
+/* AZ-700 対策の練習問題。a は正解のインデックス。 */
+(function (root) {
+'use strict';
+const D = { core: 'コア インフラ', hyb: 'ハイブリッド接続', app: 'アプリ配信', priv: 'プライベート アクセス', sec: 'セキュリティと監視' };
+const Q = [
+  { d: 'core', q: 'サブネット 10.1.0.0/24 で、VM などに割り当てられる IP アドレスはいくつですか。', c: ['256', '254', '251', '250'], a: 2, e: 'Azure は各サブネットで 5 つ (ネットワーク、既定のゲートウェイ .1、DNS 用 .2・.3、ブロードキャスト) を予約するため 256 − 5 = 251 です。' },
+  { d: 'core', q: 'Azure の IPv4 サブネットとして作成できる最小のサイズはどれですか。', c: ['/30', '/29', '/28', '/27'], a: 1, e: '/29 (8 アドレス) が最小で、予約の 5 つを除いた 3 つが使えます。' },
+  { d: 'core', q: 'VNet-A と VNet-B、VNet-B と VNet-C をそれぞれピアリングしました。VNet-A の VM から VNet-C の VM へ、追加構成なしで通信できますか。', c: ['できる。ピアリングは推移する', 'できない。ピアリングは推移しない', 'VNet-B でゲートウェイ転送を有効にすればできる', 'グローバル ピアリングのときだけできる'], a: 1, e: 'VNet ピアリングは非推移です。A–C を直接ピアリングするか、B に Firewall/NVA を置いて UDR で中継するか、Virtual WAN を使います。' },
+  { d: 'core', q: 'あるサブネットに 10.1.0.0/16 → VirtualAppliance の UDR があり、システム ルートに 10.1.1.0/24 → VNetPeering があります。10.1.1.5 宛てのパケットはどちらを使いますか。', c: ['UDR (UDR はシステム ルートより常に優先)', 'システム ルート (最長一致で /24 が選ばれる)', '両方に ECMP で分散', 'どちらも使われず破棄'], a: 1, e: 'まず最長一致でルートが選ばれます。UDR > BGP > システムという優先順位は、プレフィックスが同じ場合にだけ効きます。' },
+  { d: 'core', q: 'ハブの VPN ゲートウェイをスポークから使うために必要なピアリング設定の組み合わせはどれですか。', c: ['ハブ側: リモート ゲートウェイを使用 / スポーク側: ゲートウェイ転送を許可', 'ハブ側: ゲートウェイ転送を許可 / スポーク側: リモート ゲートウェイを使用', '両側: 転送されたトラフィックを許可', '両側: ゲートウェイ転送を許可'], a: 1, e: 'ゲートウェイを持つ側 (ハブ) で allowGatewayTransit、使う側 (スポーク) で useRemoteGateways を有効にします。' },
+  { d: 'core', q: '1 つの VNet で「自動登録」を有効にしてリンクできるプライベート DNS ゾーンはいくつですか。', c: ['1', '5', '100', '無制限'], a: 0, e: '自動登録が有効なリンクは VNet あたり 1 ゾーンだけです。解決のみのリンクは複数のゾーンに作れます。' },
+  { d: 'core', q: 'オンプレミスの DNS サーバーから Azure のプライベート DNS ゾーンの名前を解決したい。最も適切なのはどれですか。', c: ['オンプレミス DNS から 168.63.129.16 へ直接転送する', 'Azure DNS Private Resolver の受信エンドポイントへ条件付き転送する', 'パブリック DNS ゾーンにレコードを複製する', 'VNet のカスタム DNS にオンプレミス DNS を指定する'], a: 1, e: '168.63.129.16 は VNet 内からしか到達できません。オンプレミスからは DNS Private Resolver の受信エンドポイント (VNet 内の IP) に転送します。' },
+  { d: 'core', q: 'Azure 提供の名前解決 (カスタム DNS なし) で、VM 名だけで解決できる範囲はどれですか。', c: ['同じサブスクリプションのすべての VNet', '同じ VNet 内', 'ピアリングされた VNet すべて', '同じリージョン内'], a: 1, e: 'Azure 提供の DNS によるホスト名解決は同じ VNet 内に限られます。VNet をまたぐならプライベート DNS ゾーンを使います。' },
+  { d: 'hyb', q: 'ポイント対サイト (P2S) VPN とサイト間 VPN を同じゲートウェイで使いたい。必要な VPN の種類はどれですか。', c: ['PolicyBased', 'RouteBased', 'どちらでも可', 'ExpressRoute ゲートウェイ'], a: 1, e: 'P2S は RouteBased の VPN ゲートウェイが必要です。' },
+  { d: 'hyb', q: 'Azure VPN Gateway の既定の BGP ASN はどれですか。', c: ['65000', '65515', '64512', '12076'], a: 1, e: 'Azure VPN Gateway の既定 ASN は 65515 です (12076 は Microsoft の ExpressRoute 側の ASN)。' },
+  { d: 'hyb', q: 'VPN ゲートウェイを配置するサブネットについて正しいものはどれですか。', c: ['名前は任意で /29 以上', '名前は GatewaySubnet、/27 以上が推奨', '名前は GatewaySubnet、NSG の関連付けが必須', '名前は VpnSubnet、/26 以上'], a: 1, e: '名前は GatewaySubnet 固定です。最小は /29 ですが、将来の拡張や ExpressRoute との共存のため /27 以上が推奨されます。NSG はサポートされません。' },
+  { d: 'hyb', q: 'ExpressRoute で VNet 内のリソースにプライベート IP で接続するときに使うピアリングはどれですか。', c: ['Microsoft ピアリング', 'プライベート ピアリング', 'パブリック ピアリング', 'Global Reach'], a: 1, e: 'VNet 向けはプライベート ピアリング、Microsoft 365 などのパブリック サービス向けは Microsoft ピアリングです。' },
+  { d: 'hyb', q: '東京と大阪の 2 つのオンプレミス拠点が、それぞれ別の ExpressRoute 回線で Azure に接続しています。拠点同士を Microsoft のバックボーン経由で接続するには何を使いますか。', c: ['ExpressRoute FastPath', 'ExpressRoute Global Reach', 'VNet ピアリング', 'Azure Route Server'], a: 1, e: 'Global Reach は ExpressRoute 回線同士をつなぎ、オンプレミス拠点間の通信を可能にします。' },
+  { d: 'hyb', q: 'Virtual WAN で、ブランチ (VPN)・VNet・ExpressRoute の間の任意対任意の転送を使うために必要な SKU はどれですか。', c: ['Basic', 'Standard', 'Premium', 'どの SKU でも可'], a: 1, e: 'Basic は サイト間 VPN のみ。VNet 接続、ExpressRoute、P2S、ハブ間の転送などは Standard が必要です。' },
+  { d: 'app', q: 'グローバルに分散したユーザー向けの HTTP(S) アプリに、WAF・パス ベース ルーティング・エッジでのキャッシュを提供したい。最適なのはどれですか。', c: ['Azure Load Balancer', 'Application Gateway', 'Azure Front Door', 'Traffic Manager'], a: 2, e: 'Front Door はグローバルな L7 サービスで、WAF・キャッシュ・パス ベース ルーティングを提供します。Application Gateway はリージョン内の L7 です。' },
+  { d: 'app', q: '単一リージョン内の VM 群へ、TCP/UDP の L4 負荷分散を低遅延で行いたい。最適なのはどれですか。', c: ['Azure Load Balancer', 'Application Gateway', 'Azure Front Door', 'Traffic Manager'], a: 0, e: 'L4 (TCP/UDP) のリージョン内負荷分散は Azure Load Balancer です。' },
+  { d: 'app', q: 'DNS ベースで、優先順位・重み付け・地理的ルーティングを行う負荷分散サービスはどれですか。', c: ['Azure Load Balancer', 'Application Gateway', 'Azure Front Door', 'Traffic Manager'], a: 3, e: 'Traffic Manager は DNS で応答を返し分けるサービスで、データ パスには入りません。' },
+  { d: 'app', q: 'Load Balancer の正常性プローブの送信元として、NSG で許可が必要になるサービス タグはどれですか。', c: ['VirtualNetwork', 'AzureLoadBalancer', 'Internet', 'AzureCloud'], a: 1, e: 'プローブは 168.63.129.16 (AzureLoadBalancer タグ) から来ます。既定規則 AllowAzureLoadBalancerInBound で許可されています。' },
+  { d: 'priv', q: 'オンプレミスから ExpressRoute 経由で、ストレージ アカウントにプライベート IP で接続したい。何を使いますか。', c: ['サービス エンドポイント', 'プライベート エンドポイント', 'NAT Gateway', 'サービス エンドポイント ポリシー'], a: 1, e: 'プライベート エンドポイントは VNet 内にプライベート IP を持つため、ピアリングやハイブリッド接続の先からも使えます。サービス エンドポイントはその VNet のサブネットからだけです。' },
+  { d: 'priv', q: 'Blob ストレージのプライベート エンドポイント用に VNet へリンクするプライベート DNS ゾーンはどれですか。', c: ['blob.core.windows.net', 'privatelink.blob.core.windows.net', 'privatelink.storage.azure.com', 'private.blob.core.windows.net'], a: 1, e: 'privatelink.blob.core.windows.net です。パブリック名の CNAME が privatelink の名前を指し、そこでプライベート IP が返ります。' },
+  { d: 'priv', q: 'サブネットに NAT Gateway が関連付けられており、そのサブネットの VM にインスタンス レベルのパブリック IP も付いています。VM からインターネットへの送信に使われるのはどれですか。', c: ['VM のパブリック IP', 'NAT Gateway のパブリック IP', 'Load Balancer のフロントエンド IP', 'ランダムに選択'], a: 1, e: '送信は NAT Gateway が優先されます。VM のパブリック IP は受信の応答などに使われます。' },
+  { d: 'priv', q: 'Azure Bastion をデプロイするサブネットの要件として正しいものはどれですか。', c: ['名前は任意、/29 以上', '名前は AzureBastionSubnet、/26 以上', '名前は AzureBastionSubnet、/27 以上', '名前は BastionSubnet、/24'], a: 1, e: 'AzureBastionSubnet、/26 以上です。ルート テーブルは関連付けできません。' },
+  { d: 'sec', q: 'NSG のカスタム セキュリティ規則に指定できる優先度の範囲はどれですか。', c: ['1〜1000', '100〜4096', '100〜65000', '1000〜65500'], a: 1, e: '100〜4096 です。数値が小さいほど先に評価されます。既定規則は 65000 以降です。' },
+  { d: 'sec', q: 'Azure Firewall (クラシック ルール) の規則の処理順として正しいものはどれですか。', c: ['アプリケーション → ネットワーク → DNAT', 'DNAT → ネットワーク → アプリケーション', 'ネットワーク → DNAT → アプリケーション', '優先度の数値だけで決まる'], a: 1, e: 'DNAT → ネットワーク → アプリケーションの順です。ネットワーク ルールに一致すると、アプリケーション ルールは評価されません。' },
+  { d: 'sec', q: 'TLS インスペクションと シグネチャ ベースの IDPS が必要です。Azure Firewall のどの SKU を選びますか。', c: ['Basic', 'Standard', 'Premium', 'どの SKU でも可'], a: 2, e: 'TLS インスペクション、IDPS、URL フィルタリングは Premium の機能です。' },
+  { d: 'sec', q: 'Azure Firewall を配置するサブネットの名前とサイズはどれですか。', c: ['FirewallSubnet /24', 'AzureFirewallSubnet /26', 'AzureFirewallSubnet /29', 'GatewaySubnet /27'], a: 1, e: 'AzureFirewallSubnet、/26 です。' },
+  { d: 'sec', q: 'ハブの Firewall 経由でスポーク間を通信させたところ、宛先スポークでパケットが破棄されました。UDR と Firewall ルールは正しい場合、まず確認すべきピアリング設定はどれですか。', c: ['仮想ネットワーク アクセスを許可', '転送されたトラフィックを許可', 'ゲートウェイ転送を許可', 'リモート ゲートウェイを使用'], a: 1, e: 'ハブで転送された (送信元がハブ以外の) トラフィックを受け入れるには、スポーク側ピアリングで「転送されたトラフィックを許可」を有効にします。' },
+  { d: 'sec', q: 'VM 宛ての特定の通信が NSG のどの規則で許可・拒否されるかを確認する Network Watcher の機能はどれですか。', c: ['次ホップ', 'IP フロー検証', '接続モニター', 'パケット キャプチャ'], a: 1, e: 'IP フロー検証は 5 タプルを指定して、どの NSG 規則で許可・拒否されるかを返します。次ホップはルーティングの確認に使います。' },
+  { d: 'sec', q: 'これから仮想ネットワークのトラフィック ログを取得したい。推奨される方法はどれですか。', c: ['NSG フロー ログ', '仮想ネットワーク フロー ログ', 'Azure Firewall の診断ログのみ', 'パケット キャプチャを常時実行'], a: 1, e: 'NSG フロー ログは廃止予定で新規作成もできなくなっています。仮想ネットワーク フロー ログが後継です。' },
+  { d: 'sec', q: 'DDoS Network Protection にあり、DDoS IP Protection にはない特典はどれですか。', c: ['L3/L4 の常時監視と自動軽減', 'DDoS Rapid Response サポートとコスト保護', 'アラートとメトリック', '適応型チューニング'], a: 1, e: '自動軽減や監視は両方にあります。DDoS Rapid Response (DRR) サポート、コスト保護、WAF の割引は Network Protection だけです。' },
+];
+root.Quiz = { D, Q };
+})(typeof window !== 'undefined' ? window : globalThis);
