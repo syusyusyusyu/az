@@ -299,7 +299,7 @@ $('reference').addEventListener('click', e => { const a = e.target.closest('[dat
 
 /* ---------- ルーティング ---------- */
 function route() {
-  .hidden = true;
+  document.getElementById('toast').hidden = true;
   const h = location.hash.slice(1) || 'labs';
   const m = /^lab-(\d+)$/.exec(h);
   const prevMode = mode();
