@@ -61,7 +61,9 @@ main{flex:1;min-height:0;display:flex;flex-direction:column}
 .badge.nsg{fill:var(--ng-tint)}.badge.rt{fill:var(--ok-tint)}.badge.nat{fill:var(--az-tint)}
 .btxt{fill:var(--ink);font-size:10.5px;font-weight:500}
 .chip rect:first-child{fill:var(--bg);stroke:var(--az);stroke-width:1.2}
-.chip .ico{fill:var(--az)}.chip.fw .ico{fill:var(--ng)}.chip.gw .ico,.chip.bas .ico{fill:var(--ok)}
+.chip .ico{fill:var(--az)}.chip.fw .ico{fill:var(--ng)}.chip.agw .ico,.chip.lb .ico{fill:var(--az-ink)}.chip.agw rect:first-child,.chip.lb rect:first-child{stroke:var(--az-ink);stroke-width:2}
+.lbline{fill:none;stroke:var(--az);stroke-width:1.4;stroke-dasharray:3 4;opacity:.75}
+.ext.lbx rect{stroke:var(--az);stroke-dasharray:none;stroke-width:2}.chip.gw .ico,.chip.bas .ico{fill:var(--ok)}
 .chip.fw rect:first-child{stroke:var(--ng)}.chip.gw rect:first-child,.chip.bas rect:first-child{stroke:var(--ok)}
 .itxt{fill:#fff;font:700 9px var(--mono)}
 .ctxt{fill:var(--ink);font-size:11px;font-weight:700}

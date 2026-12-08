@@ -10,6 +10,8 @@ function chipsFor(s, v, sn) {
   Object.values(s.fws).filter(x => x.vnet === v.name && x.subnet === sn.name).forEach(x => out.push({ id: x.name, k: 'fw', t: x.name, ip: x.ip }));
   Object.values(s.gws).filter(x => x.vnet === v.name && x.subnet === sn.name).forEach(x => out.push({ id: x.name, k: 'gw', t: x.name, ip: x.ip }));
   Object.values(s.bastions).filter(x => x.vnet === v.name && x.subnet === sn.name).forEach(x => out.push({ id: x.name, k: 'bas', t: x.name, ip: x.ip }));
+  Object.values(s.agws || {}).filter(x => x.vnet === v.name && x.subnet === sn.name).forEach(x => out.push({ id: x.name, k: 'agw', t: x.name, ip: x.ip }));
+  Object.values(s.lbs || {}).filter(x => x.vnet === v.name && x.subnet === sn.name).forEach(x => out.push({ id: x.name, k: 'lb', t: x.name, ip: x.ip }));
   return out;
 }
 const badges = sn => [sn.nsg && ['nsg', 'NSG ' + sn.nsg], sn.rt && ['rt', 'UDR ' + sn.rt], sn.nat && ['nat', 'NAT ' + sn.nat]].filter(Boolean);
@@ -40,17 +42,21 @@ function render(s) {
   });
   const needNet = s.last && s.last.path.includes('internet');
   const lng = Object.values(s.lngs)[0];
-  const side = needNet || lng;
+  const pubLbs = Object.values(s.lbs || {}).filter(l => l.pip);
+  const side = needNet || lng || pubLbs.length;
   const totalW = PAD * 2 + cols * W + (cols - 1) * GX + (side ? GX + 150 : 0);
   let totalH = y - GY + PAD;
 
   // 外部ノード
   const ex = PAD + cols * (W + GX);
-  if (needNet) { pos.internet = { x: ex, y: TOP, w: 150, h: 58 }; }
+  let sy = TOP;
+  if (needNet) { pos.internet = { x: ex, y: sy, w: 150, h: 58 }; sy += 58 + 26; }
+  pubLbs.forEach(l => { pos[l.name] = { x: ex, y: sy, w: 150, h: 64 }; sy += 64 + 22; });
+  totalH = Math.max(totalH, sy + PAD);
   if (lng) {
     const gwv = Object.values(s.gws).find(g => Object.values(s.conns).some(c => c.gw === g.name && c.lng === lng.name));
     const gy = gwv && boxes[gwv.vnet] ? boxes[gwv.vnet].y + boxes[gwv.vnet].h - 80 : TOP + (needNet ? 90 : 0);
-    pos.onprem = { x: ex, y: Math.max(gy, needNet ? TOP + 90 : TOP), w: 150, h: 76 };
+    pos.onprem = { x: ex, y: Math.max(gy, sy), w: 150, h: 76 };
     totalH = Math.max(totalH, pos.onprem.y + 76 + PAD);
   }
 
@@ -107,7 +113,7 @@ function render(s) {
       x.ch.forEach((ch, i) => {
         const cx = c.x + 16 + (i % 2) * (CW + 6), cy = by + Math.floor(i / 2) * (CH + 6);
         pos[ch.id] = { x: cx, y: cy, w: CW, h: CH };
-        const icon = { vm: 'VM', fw: 'FW', gw: 'GW', bas: 'BA' }[ch.k];
+        const icon = { vm: 'VM', fw: 'FW', gw: 'GW', bas: 'BA', agw: 'AG', lb: 'LB' }[ch.k];
         parts.push(`<g class="chip ${ch.k}"><rect x="${cx}" y="${cy}" width="${CW}" height="${CH}" rx="5"/><rect class="ico" x="${cx + 4}" y="${cy + 4}" width="22" height="${CH - 8}" rx="3"/><text class="itxt" x="${cx + 15}" y="${cy + 17}" text-anchor="middle">${icon}</text>` +
           `<text class="ctxt" x="${cx + 31}" y="${cy + 12}">${esc(ch.t.length > 15 ? ch.t.slice(0, 14) + '…' : ch.t)}</text><text class="cip" x="${cx + 31}" y="${cy + 22}">${esc(ch.ip || '')}${ch.pip ? ' +PIP' : ''}${ch.nsg ? ' +NSG' : ''}</text></g>`);
       });
@@ -116,6 +122,11 @@ function render(s) {
     parts.push('</g>');
   }
   if (pos.internet) { const p = pos.internet; parts.push(`<g class="ext net"><rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="29"/><text x="${p.x + p.w / 2}" y="${p.y + 34}" text-anchor="middle">インターネット</text></g>`); }
+  for (const l of pubLbs) {
+    const p = pos[l.name], members = Object.values(l.pools).flat().map(nic => Object.values(s.vms).find(v => v.nic === nic)).filter(v => v && pos[v.name]);
+    members.forEach(v => { const c = pos[v.name]; parts.push(`<path class="lbline" d="M${p.x} ${p.y + p.h / 2}L${c.x + c.w} ${c.y + c.h / 2}"/>`); });
+    parts.push(`<g class="ext lbx"><rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="8"/><text x="${p.x + 12}" y="${p.y + 22}">LB ${esc(l.name.length > 13 ? l.name.slice(0, 12) + '…' : l.name)}</text><text class="sm" x="${p.x + 12}" y="${p.y + 40}">${esc(s.pips[l.pip] ? s.pips[l.pip].ip : '')}</text><text class="sm" x="${p.x + 12}" y="${p.y + 56}">プール ${members.length} 台 · 規則 ${l.rules.length}</text></g>`);
+  }
   if (pos.onprem) { const p = pos.onprem; parts.push(`<g class="ext onp"><rect x="${p.x}" y="${p.y}" width="${p.w}" height="${p.h}" rx="8"/><text x="${p.x + 12}" y="${p.y + 24}">オンプレミス</text><text class="sm" x="${p.x + 12}" y="${p.y + 44}">${esc(lng.prefixes.join(', '))}</text><text class="sm" x="${p.x + 12}" y="${p.y + 62}">VPN 装置 ${esc(lng.gwIp)}</text></g>`); }
 
   // 直近のテスト経路

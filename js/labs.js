@@ -34,6 +34,11 @@ const PEER = [
   `az network vnet peering create -g ${RG} -n spoke2-to-hub --vnet-name vnet-spoke2 --remote-vnet vnet-hub --allow-vnet-access`,
 ];
 
+
+const nginx = (vm, text) => `az vm run-command invoke -g ${RG} -n ${vm} --command-id RunShellScript --scripts "sudo apt-get update && sudo apt-get install -y nginx && echo ${text} | sudo tee /var/www/html/index.html"`;
+const curlTo = (pip, path) => `curl http://$(az network public-ip show -g ${RG} -n ${pip} --query ipAddress -o tsv)${path || '/'}`;
+const web = (s, ok, code, f) => s.tests.some(t => t.src === 'internet' && t.ok === ok && (!code || t.code === code) && (!f || f(t)));
+
 const LABS = [
 {
   id: 'lab1', n: 1, title: 'VNet・サブネットと IP アドレス', domain: 'コア ネットワーク インフラ', book: 'IP ネットワークの基礎知識 / Azure ネットワーク サービス', minutes: 10,
@@ -170,6 +175,54 @@ const LABS = [
     'Azure VPN Gateway の既定の BGP ASN は 65515。アクティブ/アクティブ構成ではパブリック IP を 2 つ使います。',
     'ExpressRoute: プライベート ピアリング (VNet 向け) と Microsoft ピアリング (Microsoft 365・パブリック サービス向け)。Global Reach でオンプレミス拠点同士を接続。',
     'スポークのルート テーブルで「ゲートウェイのルートを伝達する」を無効にすると、BGP で学習したオンプレミスのルートがそのサブネットに入らなくなります。'],
+},{
+  id: 'lab8', n: 8, title: 'Azure Load Balancer で Web サーバーを冗長化', domain: 'アプリケーション配信 (負荷分散)', book: 'Azure ネットワーク サービス / シナリオ別ユースケース', minutes: 20,
+  intro: `<p><b>Azure Load Balancer</b> は L4 (TCP/UDP) の負荷分散サービスです。フロントエンド IP に届いた通信を、<b>負荷分散規則</b>に従って<b>バックエンド プール</b>の VM に振り分けます。転送先は<b>正常性プローブ</b>で正常と判定された VM だけです。</p>
+<p>2 台の Web サーバーの前にパブリック ロード バランサー (Standard) を置きます。途中で 2 回失敗するので、それぞれの原因を確かめましょう。前提環境では Web サブネットに、既定の規則だけを持つ NSG <code>nsg-web</code> が関連付けてあります。</p>`,
+  pre: [`az group create -n ${RG} -l japaneast`, `az network vnet create -g ${RG} -n vnet-lb --address-prefixes 10.40.0.0/16 --subnet-name snet-web --subnet-prefixes 10.40.1.0/24`,
+    `az network nsg create -g ${RG} -n nsg-web`, `az network vnet subnet update -g ${RG} --vnet-name vnet-lb -n snet-web --network-security-group nsg-web`,
+    vmc('vm-web1', 'vnet-lb', 'snet-web'), vmc('vm-web2', 'vnet-lb', 'snet-web')],
+  steps: [
+    { t: 'パブリック IP とロード バランサーを作る', d: 'SKU は Standard (Basic は廃止済み)。フロントエンド IP 構成とバックエンド プールも同時に作ります。', cmd: [`az network public-ip create -g ${RG} -n pip-lb --sku Standard`, `az network lb create -g ${RG} -n lb-web --sku Standard --public-ip-address pip-lb --frontend-ip-name fe-web --backend-pool-name pool-web`], ok: s => !!s.lbs && !!s.lbs['lb-web'] },
+    { t: '正常性プローブを作る', d: 'HTTP で / を 5 秒ごとに確認します。200 が返らない VM には振り分けません。', cmd: [`az network lb probe create -g ${RG} --lb-name lb-web -n probe-http --protocol Http --port 80 --path /`], ok: s => s.lbs && s.lbs['lb-web'] && !!s.lbs['lb-web'].probes['probe-http'] },
+    { t: '負荷分散規則を作る', d: 'フロントエンドの 80/TCP をバックエンドの 80/TCP へ。送信 SNAT は無効にしておくのが推奨です。', cmd: [`az network lb rule create -g ${RG} --lb-name lb-web -n rule-http --protocol Tcp --frontend-port 80 --backend-port 80 --frontend-ip-name fe-web --backend-pool-name pool-web --probe-name probe-http --disable-outbound-snat true`], ok: s => s.lbs && s.lbs['lb-web'] && s.lbs['lb-web'].rules.length > 0 },
+    { t: '2 台の NIC をバックエンド プールに追加', d: 'NIC の IP 構成 (az vm create では ipconfig + VM 名) をプールに入れます。', cmd: [`az network nic ip-config address-pool add -g ${RG} --nic-name vm-web1VMNic --ip-config-name ipconfigvm-web1 --lb-name lb-web --address-pool pool-web`, `az network nic ip-config address-pool add -g ${RG} --nic-name vm-web2VMNic --ip-config-name ipconfigvm-web2 --lb-name lb-web --address-pool pool-web`], ok: s => s.lbs && s.lbs['lb-web'] && (s.lbs['lb-web'].pools['pool-web'] || []).length >= 2 },
+    { t: 'アクセスして失敗を観察する (1 回目)', d: 'curl はインターネット上のクライアントから送られます。まだ VM で Web サーバーが動いていないので、プローブが失敗するはずです。', cmd: [curlTo('pip-lb')], ok: s => web(s, false, 'LB_NOHEALTHY') },
+    { t: '両方の VM に nginx を入れる', d: 'Run Command で VM の中でスクリプトを実行します。応答に VM 名が出るよう index.html も書き換えます。', cmd: [nginx('vm-web1', 'vm-web1'), nginx('vm-web2', 'vm-web2')], ok: s => ['vm-web1', 'vm-web2'].every(v => s.vms[v] && s.vms[v].apps && s.vms[v].apps[80]) },
+    { t: 'アクセスして失敗を観察する (2 回目)', d: 'プローブは成功するようになりました。それでも届かない理由は NSG です。メッセージを読んでみましょう。', cmd: [curlTo('pip-lb')], ok: s => web(s, false, 'NSG_IN') },
+    { t: 'インターネットからの HTTP を NSG で許可', d: 'Standard のロード バランサーとパブリック IP は「既定で閉じている」設計です。受信させたい通信は NSG で明示的に許可します。', cmd: [`az network nsg rule create -g ${RG} --nsg-name nsg-web -n Allow-HTTP-Internet --priority 100 --direction Inbound --access Allow --protocol Tcp --source-address-prefixes Internet --destination-port-ranges 80`], ok: s => s.nsgs['nsg-web'] && s.nsgs['nsg-web'].rules.some(r => r.access === 'Allow' && r.ports.includes('80')) },
+    { t: '何回かアクセスして振り分けを確認', d: '送信元ポートが変わるたびに 5 タプル ハッシュで振り分け先が決まります。2 台の両方から応答が来れば完了です。', cmd: [curlTo('pip-lb'), curlTo('pip-lb'), curlTo('pip-lb')], ok: s => new Set(s.tests.filter(t => t.src === 'internet' && t.ok && t.via === 'lb-web').map(t => t.dstVm)).size >= 2 },
+  ],
+  tips: ['Load Balancer は L4。HTTP のパスやホスト名では振り分けられません (それは Application Gateway / Front Door)。',
+    '既定の分散モードは 5 タプル ハッシュ (送信元 IP・送信元ポート・宛先 IP・宛先ポート・プロトコル)。セッション維持が必要なら「クライアント IP」(2 タプル) や「クライアント IP とプロトコル」(3 タプル) を選びます。',
+    '正常性プローブは 168.63.129.16 (AzureLoadBalancer タグ) から届きます。既定の NSG 規則 AllowAzureLoadBalancerInBound で許可されています。',
+    'Standard SKU は既定で閉じており、NSG で明示的に許可します。バックエンド プールのメンバーは 1 つの VNet 内に限られます。',
+    'HA ポート (プロトコル All・ポート 0) は内部ロード バランサー専用。NVA の冗長化に使います。',
+    '送信接続はロード バランサーの送信規則か NAT Gateway で明示的に構成します (NAT Gateway が優先)。'],
+},
+{
+  id: 'lab9', n: 9, title: 'Application Gateway でパス ベース ルーティング', domain: 'アプリケーション配信 (L7)', book: 'Azure ネットワーク サービス / シナリオ別ユースケース', minutes: 20,
+  intro: `<p><b>Application Gateway</b> は L7 (HTTP/HTTPS) のロード バランサーです。URL のパスやホスト名を見て振り分け先を変えたり、TLS を終端したり、WAF で攻撃を防いだりできます。</p>
+<p>通常のページは <code>vm-web1</code>、<code>/images/*</code> は画像サーバー 2 台に振り分けます。3 台の VM には nginx が入った状態から始めます。</p>`,
+  pre: [`az group create -n ${RG} -l japaneast`, `az network vnet create -g ${RG} -n vnet-app --address-prefixes 10.30.0.0/16 --subnet-name snet-web --subnet-prefixes 10.30.1.0/24`,
+    vmc('vm-web1', 'vnet-app', 'snet-web'), vmc('vm-img1', 'vnet-app', 'snet-web'), vmc('vm-img2', 'vnet-app', 'snet-web'),
+    nginx('vm-web1', 'web-page-from-vm-web1'), nginx('vm-img1', 'image-from-vm-img1'), nginx('vm-img2', 'image-from-vm-img2')],
+  steps: [
+    { t: 'Application Gateway 専用のサブネットを作る', d: 'ほかのリソースは置けません。v2 では /24 が推奨です。', cmd: [`az network vnet subnet create -g ${RG} --vnet-name vnet-app -n snet-appgw --address-prefixes 10.30.0.0/24`], ok: s => !!H.sub(s, 'vnet-app', 'snet-appgw') },
+    { t: 'Application Gateway を作る', d: 'Standard_v2 で、既定のバックエンド プールに vm-web1 (10.30.1.4) を入れます。v2 ではルールの優先度 (--priority) が必須です。', cmd: [`az network public-ip create -g ${RG} -n pip-agw --sku Standard`, `az network application-gateway create -g ${RG} -n agw-web --sku Standard_v2 --capacity 2 --vnet-name vnet-app --subnet snet-appgw --public-ip-address pip-agw --frontend-port 80 --http-settings-port 80 --servers 10.30.1.4 --priority 100`], ok: s => s.agws && !!s.agws['agw-web'] },
+    { t: 'バックエンドの正常性を確認', d: '', cmd: [`az network application-gateway show-backend-health -g ${RG} -n agw-web -o table`], ok: s => H.ran(s, 'network application-gateway show-backend-health') },
+    { t: 'トップ ページにアクセス', d: 'すべての要求が vm-web1 に届きます。', cmd: [curlTo('pip-agw', '/')], ok: s => web(s, true, null, t => t.dstVm === 'vm-web1') },
+    { t: '画像サーバー用のバックエンド プールを作る', d: '', cmd: [`az network application-gateway address-pool create -g ${RG} --gateway-name agw-web -n pool-images --servers 10.30.1.5 10.30.1.6`], ok: s => s.agws && s.agws['agw-web'] && !!s.agws['agw-web'].pools['pool-images'] },
+    { t: 'URL パス マップを作る', d: '/images/* は pool-images、それ以外は既定のプールへ。', cmd: [`az network application-gateway url-path-map create -g ${RG} --gateway-name agw-web -n path-map --paths "/images/*" --address-pool pool-images --default-address-pool appGatewayBackendPool --http-settings appGatewayBackendHttpSettings --default-http-settings appGatewayBackendHttpSettings --rule-name images`], ok: s => s.agws && s.agws['agw-web'] && !!s.agws['agw-web'].pathMaps['path-map'] },
+    { t: 'ルールをパス ベースに切り替える', d: 'パス マップは作るだけでは使われません。要求ルーティング規則の種類を変更します。', cmd: [`az network application-gateway rule update -g ${RG} --gateway-name agw-web -n rule1 --rule-type PathBasedRouting --url-path-map path-map`], ok: s => s.agws && s.agws['agw-web'] && s.agws['agw-web'].rules[0].type === 'PathBasedRouting' },
+    { t: '/images/ にアクセスする', d: '何回か実行すると、画像サーバー 2 台にラウンド ロビンで振り分けられます。', cmd: [curlTo('pip-agw', '/images/logo.png'), curlTo('pip-agw', '/images/logo.png')], ok: s => web(s, true, null, t => /^\/images\//.test(t.path) && /^vm-img/.test(t.dstVm)) },
+    { t: 'トップ ページは引き続き vm-web1', d: 'パスに一致しない要求は既定のプールに行きます。', cmd: [curlTo('pip-agw', '/about.html')], ok: s => web(s, true, null, t => t.path === '/about.html' && t.dstVm === 'vm-web1') },
+  ],
+  tips: ['Application Gateway v2 は専用サブネットが必要 (/24 推奨)。サブネットに NSG を付ける場合は GatewayManager からの 65200-65535 の受信を許可します。',
+    'ルーティング: パス ベース (/images/* など) とマルチサイト (ホスト名ごとのリスナー)。v2 ではルールの優先度が必須。',
+    'バックエンドに届く通信の送信元は Application Gateway のプライベート IP です。バックエンドの NSG ではインターネットではなく Application Gateway のサブネットを許可します。',
+    'TLS 終端・エンド ツー エンド TLS・Cookie ベースのセッション アフィニティ・接続ドレインに対応。WAF は WAF_v2 SKU + WAF ポリシーで有効にします (OWASP コア ルール セット)。',
+    'グローバルに配信するなら Azure Front Door、DNS で振り分けるなら Traffic Manager。リージョン内の HTTP は Application Gateway です。'],
 },
 ];
 

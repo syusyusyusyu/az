@@ -28,7 +28,7 @@ const fail = (c, m) => { throw new AzError(c, m); };
 
 function fresh() {
   return { rgs: {}, vnets: {}, nsgs: {}, rts: {}, peerings: [], pips: {}, vms: {}, nats: {}, bastions: {},
-    fws: {}, gws: {}, lngs: {}, conns: {}, zones: {}, events: [], tests: [], history: [], seq: 0, last: null };
+    fws: {}, gws: {}, lngs: {}, conns: {}, zones: {}, lbs: {}, agws: {}, events: [], tests: [], history: [], seq: 0, last: null };
 }
 
 /* ---------- 引数 ---------- */
@@ -99,7 +99,7 @@ const SPECIAL = {
 function usedIps(s, vnet, subnet) {
   const ips = [];
   for (const v of Object.values(s.vms)) if (v.vnet === vnet && v.subnet === subnet) ips.push(v.ip);
-  for (const r of [...Object.values(s.fws), ...Object.values(s.gws), ...Object.values(s.bastions)]) if (r.vnet === vnet && r.subnet === subnet && r.ip) ips.push(r.ip);
+  for (const r of [...Object.values(s.fws), ...Object.values(s.gws), ...Object.values(s.bastions), ...Object.values(s.lbs), ...Object.values(s.agws)]) if (r.vnet === vnet && r.subnet === subnet && r.ip) ips.push(r.ip);
   return new Set(ips);
 }
 function allocIp(s, vnet, sn, want) {
@@ -267,6 +267,8 @@ function resolve(s, vm, name) {
 function owner(s, ip) {
   const v = Object.values(s.vms).find(x => x.ip === ip); if (v) return { kind: 'vm', name: v.name, vnet: v.vnet, subnet: v.subnet, vm: v };
   const f = Object.values(s.fws).find(x => x.ip === ip); if (f) return { kind: 'fw', name: f.name, vnet: f.vnet, subnet: f.subnet };
+  const lb = Object.values(s.lbs).find(x => x.ip === ip); if (lb) return { kind: 'lb', name: lb.name, vnet: lb.vnet, subnet: lb.subnet, lb };
+  const ag = Object.values(s.agws).find(x => x.ip === ip); if (ag) return { kind: 'agw', name: ag.name, vnet: ag.vnet, subnet: ag.subnet };
   return null;
 }
 function nsgCheck(s, st, target, dir, pkt) {
@@ -315,7 +317,14 @@ function testConn(s, srcName, dest, port, proto) {
         if (!rp || !rp.allowForwarded) return end(false, 'FORWARDED', `${t.vnet} 側のピアリング ${rp ? rp.name : ''} で「転送されたトラフィックを許可 (allowForwardedTraffic)」が無効です。${pos.vnet} から転送されたパケットは破棄されます。`);
         st.push(['out', `· ピアリング ${rp.name}: 転送されたトラフィックを許可 = true`]);
       }
-      if (t.kind === 'fw') { path.push(t.name); return end(true, 'OK', `${t.name} に到達しました。`); }
+      if (t.kind === 'fw' || t.kind === 'agw') { path.push(t.name); return end(true, 'OK', `${t.name} に到達しました。`); }
+      if (t.kind === 'lb') {
+        path.push(t.name); st.push(['out', `· 内部ロード バランサー ${t.name} のフロントエンド ${dstIp}`]);
+        const lr = lbForward(s, st, path, t.lb, vm.ip, port, proto);
+        if (!lr.ok) return end(false, lr.code, lr.msg);
+        dstVm = lr.vm.name;
+        return end(true, 'OK', `到達可能 (Reachable) — 内部ロード バランサー ${t.name} 経由で ${lr.vm.name} (${lr.vm.ip}:${lr.bport}) に接続しました。`);
+      }
       dstVm = t.name;
       const inn = nsgCheck(s, st, t, 'Inbound', pkt);
       path.push(t.name);
@@ -401,7 +410,7 @@ def('group create', 'リソース グループを作成', (s, o) => {
 def('group list', 'リソース グループの一覧', (s, o) => ({ out: listOut(o, Object.values(s.rgs), [['Name', r => r.name], ['Location', r => r.location], ['Status', () => 'Succeeded']], r => ({ name: r.name, location: r.location })) }));
 def('group delete', 'リソース グループと中のリソースをすべて削除', (s, o) => {
   const g = o.req('name'); if (!s.rgs[g]) fail('ResourceGroupNotFound', `Resource group '${g}' could not be found.`);
-  for (const k of ['vnets', 'nsgs', 'rts', 'pips', 'vms', 'nats', 'bastions', 'fws', 'gws', 'lngs', 'conns', 'zones'])
+  for (const k of ['vnets', 'nsgs', 'rts', 'pips', 'vms', 'nats', 'bastions', 'fws', 'gws', 'lngs', 'conns', 'zones', 'lbs', 'agws'])
     for (const [n, r] of Object.entries(s[k])) if (r.rg === g) delete s[k][n];
   s.peerings = s.peerings.filter(p => p.rg !== g && s.vnets[p.vnet]);
   delete s.rgs[g];
@@ -670,8 +679,9 @@ def('vm create', '仮想マシンを作成 (NIC・IP の割り当てを確認)',
   o.req('image');
   const v = vnetOf(s, o.req('vnet-name')); const snName = lastSeg(o.req('subnet')); const sn = subnetOf(s, v, snName);
   if (ENDPOINT_SUBNETS.includes(sn.name)) fail('SubnetReservedForService', `${sn.name} は専用サブネットのため VM を配置できません。`);
+  if (agwIn(s, v.name, sn.name)) fail('SubnetReservedForService', `${sn.name} は Application Gateway 専用のサブネットのため VM を配置できません。`);
   const ip = allocIp(s, v.name, sn, o.str('private-ip-address'));
-  const vm = { name: n, rg: g, vnet: v.name, subnet: sn.name, ip, nic: `${n}VMNic`, pip: null, nicNsg: null, size: o.str('size', 'Standard_B1s') };
+  const vm = { name: n, rg: g, vnet: v.name, subnet: sn.name, ip, nic: `${n}VMNic`, pip: null, nicNsg: null, apps: {}, size: o.str('size', 'Standard_B1s') };
   const notes = [`NIC ${vm.nic} に ${sn.name} (${sn.prefix}) から ${ip} を割り当てました。先頭 4 アドレスは Azure 予約のため .4 から使われます。`];
   const pipArg = o.has('public-ip-address') ? o.str('public-ip-address') : `${n}PublicIP`;
   if (pipArg) {
@@ -873,11 +883,258 @@ def('network watcher test-connectivity', '接続をテスト (NSG・ルート・
   return { lines: [...r.steps, ['out', JSON.stringify({ connectionStatus: r.ok ? 'Reachable' : 'Unreachable', probesSent: 66, probesFailed: r.ok ? 0 : 66, avgLatencyInMs: r.ok ? 1 + r.path.length : null }, null, 2)]] };
 });
 
+/* ---------- Load Balancer / Application Gateway ---------- */
+const agwIn = (s, v, sn) => Object.values(s.agws).find(a => a.vnet === v && a.subnet === sn);
+const listens = (vm, port) => !!(vm.apps && vm.apps[port]);
+const nsgAllows = (s, vm, src, port) => nsgCheck(s, [], { vm }, 'Inbound', { src, dst: vm.ip, port, proto: 'Tcp' });
+const poolVms = (s, lb, pool) => (lb.pools[pool] || []).map(nic => Object.values(s.vms).find(v => v.nic === nic)).filter(Boolean);
+function lbProbe(s, lb, rule, vm) {
+  const pr = rule.probe && lb.probes[rule.probe];
+  if (!pr) return { ok: true, why: `${vm.name}: 正常性プローブなし (常に転送対象)` };
+  if (!listens(vm, pr.port)) return { ok: false, why: `${vm.name}: ${pr.port} 番で待ち受けるアプリがないため ${pr.protocol} プローブが失敗` };
+  const n = nsgAllows(s, vm, '168.63.129.16', pr.port);
+  if (!n.ok) return { ok: false, why: `${vm.name}: プローブ (168.63.129.16) が拒否されました — ${n.msg}` };
+  return { ok: true, why: `${vm.name}: 正常 (${pr.protocol} ${pr.port}${pr.path ? ' ' + pr.path : ''})` };
+}
+function lbForward(s, st, path, lb, src, port, proto) {
+  const rule = lb.rules.find(r => (r.protocol === 'All' || r.protocol === proto) && (r.protocol === 'All' || r.fport === port));
+  if (!rule) return { ok: false, code: 'LB_NORULE', msg: `${lb.name} に ${proto.toUpperCase()} ${port} の負荷分散規則がありません。` };
+  const members = poolVms(s, lb, rule.pool);
+  if (!members.length) return { ok: false, code: 'LB_NOHEALTHY', msg: `バックエンド プール ${rule.pool} にメンバーがいません。` };
+  const hs = members.map(vm => ({ vm, h: lbProbe(s, lb, rule, vm) }));
+  hs.forEach(x => st.push([x.h.ok ? 'out' : 'err', `· ${x.h.ok ? '正常性' : '異常'}: ${x.h.why}`]));
+  const healthy = hs.filter(x => x.h.ok).map(x => x.vm);
+  if (!healthy.length) return { ok: false, code: 'LB_NOHEALTHY', msg: `${lb.name}: 正常なバックエンドがないため、トラフィックは転送されません。` };
+  s.seq++; const sport = 50000 + s.seq, vm = healthy[sport % healthy.length], bport = rule.protocol === 'All' ? port : rule.bport;
+  st.push(['out', `· 負荷分散規則 ${rule.name}: 5 タプル ハッシュ (送信元ポート ${sport}) で ${vm.name} (${vm.ip}:${bport}) を選択`]);
+  path.push(vm.name);
+  const n = nsgCheck(s, st, { vm }, 'Inbound', { src, dst: vm.ip, port: bport, proto });
+  if (!n.ok) return { ok: false, code: 'NSG_IN', msg: n.msg, vm };
+  if (!listens(vm, bport)) return { ok: false, code: 'NO_APP', msg: `${vm.name} の ${bport} 番で待ち受けるアプリがありません。`, vm };
+  return { ok: true, vm, bport };
+}
+function agwRoute(agw, path) {
+  const rule = [...agw.rules].sort((a, b) => a.priority - b.priority)[0];
+  if (rule.type === 'PathBasedRouting' && agw.pathMaps[rule.pathMap]) {
+    const pm = agw.pathMaps[rule.pathMap];
+    for (const r of pm.rules) if (r.paths.some(p => p.endsWith('*') ? path.startsWith(p.slice(0, -1)) : path === p))
+      return { pool: r.pool, settings: r.settings || pm.defSettings, how: `URL パス マップ ${pm.name} のルール ${r.name} (${r.paths.join(', ')}) に一致` };
+    return { pool: pm.defPool, settings: pm.defSettings, how: `URL パス マップ ${pm.name} のどのパスにも一致しないため既定のプール` };
+  }
+  return { pool: rule.pool, settings: rule.settings, how: `基本ルール ${rule.name}` };
+}
+function agwHealth(s, agw, pool, settings) {
+  const port = (agw.settings[settings] || { port: 80 }).port;
+  return (agw.pools[pool] || []).map(ip => {
+    const t = N.ip(ip) !== null ? owner(s, ip) : null;
+    if (!t || t.kind !== 'vm') return { ip, port, ok: false, why: `${ip}: バックエンドが見つかりません` };
+    const r = lookup(effRoutes(s, agw.vnet, agw.subnet), ip);
+    if (!r || !['VnetLocal', 'VNetPeering'].includes(r.type)) return { ip, port, vm: t.vm, ok: false, why: `${t.name}: Application Gateway のサブネットから到達できません` };
+    if (!listens(t.vm, port)) return { ip, port, vm: t.vm, ok: false, why: `${t.name}: ${port} 番で応答がなく、既定のプローブ (GET /) が失敗` };
+    const n = nsgAllows(s, t.vm, agw.ip, port);
+    if (!n.ok) return { ip, port, vm: t.vm, ok: false, why: `${t.name}: ${n.msg}` };
+    return { ip, port, vm: t.vm, ok: true, why: `${t.name} (${ip}:${port}): Healthy` };
+  });
+}
+const page = vm => vm.page || `Welcome to nginx! (${vm.name})`;
+function curl(s, tokens) {
+  const url = tokens.find(t => /^https?:\/\//i.test(t)) || tokens.find(t => !t.startsWith('-') && /\d+\.\d+\.\d+\.\d+/.test(t));
+  if (!url) fail('UsageError', 'curl http://<パブリック IP>/<パス> の形で指定します。');
+  const m = /^(https?):\/\/([^/:]+)(?::(\d+))?(\/.*)?$/i.exec(url.includes('://') ? url : 'http://' + url);
+  if (!m) fail('UsageError', `URL ${url} を解釈できません。`);
+  const host = m[2], port = +(m[3] || (/^https$/i.test(m[1]) ? 443 : 80)), path = m[4] || '/', client = '203.0.113.50';
+  const timeout = `curl: (28) Failed to connect to ${host} port ${port}: Connection timed out`;
+  const st = [['dim', `# curl はインターネット上のクライアント (${client}) から実行されます`]], p = ['internet'];
+  let via = null;
+  const rec = (ok, code, vm) => { s.tests.push({ src: 'internet', dst: url.toLowerCase(), dstIp: host, dstVm: vm ? vm.name : null, port, path, ok, code, via }); s.last = { path: p, ok }; };
+  const lb = Object.values(s.lbs).find(l => l.pip && s.pips[l.pip] && s.pips[l.pip].ip === host);
+  const agw = Object.values(s.agws).find(a => s.pips[a.pip] && s.pips[a.pip].ip === host);
+  if (lb) {
+    via = lb.name; p.push(lb.name);
+    st.push(['info', `${client} → ロード バランサー ${lb.name} のフロントエンド ${host}:${port}`]);
+    const r = lbForward(s, st, p, lb, client, port, 'Tcp');
+    rec(r.ok, r.ok ? 'OK' : r.code, r.vm);
+    if (!r.ok) { st.push(['err', '✗ ' + r.msg], ['out', timeout]); return st; }
+    st.push(['ok', `✓ ${r.vm.name} が応答しました`], ['out', `HTTP/1.1 200 OK\nServer: nginx\n\n${page(r.vm)}`]);
+    return st;
+  }
+  if (agw) {
+    via = agw.name; p.push(agw.name);
+    st.push(['info', `${client} → Application Gateway ${agw.name} ${host}:${port}${path}`]);
+    if (port !== agw.fport) { rec(false, 'AGW_PORT'); st.push(['err', `✗ ${agw.name} のリスナーはポート ${agw.fport} で待ち受けています。`], ['out', timeout]); return st; }
+    const rt = agwRoute(agw, path);
+    st.push(['out', `· リスナー (ポート ${agw.fport}) → ${rt.how} → バックエンド プール ${rt.pool}`]);
+    const hs = agwHealth(s, agw, rt.pool, rt.settings);
+    if (!hs.length) st.push(['err', `· バックエンド プール ${rt.pool} にサーバーがありません`]);
+    hs.forEach(h => st.push([h.ok ? 'out' : 'err', `· ${h.ok ? '正常性' : '異常'}: ${h.why}`]));
+    const ok = hs.filter(h => h.ok);
+    if (!ok.length) { rec(false, 'AGW_502'); st.push(['err', '✗ 正常なバックエンドがありません'], ['out', 'HTTP/1.1 502 Bad Gateway\nServer: Microsoft-Azure-Application-Gateway/v2']); return st; }
+    agw.rr = (agw.rr || 0) + 1; const h = ok[agw.rr % ok.length];
+    p.push(h.vm.name);
+    st.push(['out', `· ラウンド ロビンで ${h.vm.name} (${h.ip}:${h.port}) に転送。送信元は ${agw.name} のプライベート IP ${agw.ip} になります`]);
+    rec(true, 'OK', h.vm);
+    st.push(['ok', `✓ ${h.vm.name} が応答しました`], ['out', `HTTP/1.1 200 OK\nServer: nginx\n\n${page(h.vm)}`]);
+    return st;
+  }
+  rec(false, 'NO_HOST');
+  st.push(['out', timeout], ['note', `${host} を持つパブリック ロード バランサーや Application Gateway がありません。`]);
+  return st;
+}
+
+def('vm run-command invoke', 'VM 内でスクリプトを実行 (Web サーバーのインストールなど)', (s, o) => {
+  rgOf(s, o); const vm = need(s.vms, o.req('name'), 'Microsoft.Compute/virtualMachines');
+  if (!/^RunShellScript$/i.test(o.req('command-id'))) fail('InvalidArgumentValue', 'Linux VM では --command-id RunShellScript を指定します。');
+  const sc = (o.list('scripts') || []).join(' '); if (!sc) fail('MissingArgument', 'the following arguments are required: --scripts');
+  vm.apps = vm.apps || {}; const notes = [];
+  if (/nginx|apache2|httpd/.test(sc)) { vm.apps[80] = true; notes.push(`${vm.name} で Web サーバーが 80/TCP の待ち受けを開始しました。`); }
+  const m = /http\.server\s+(\d+)/.exec(sc); if (m) { vm.apps[+m[1]] = true; notes.push(`${vm.name} で ${m[1]}/TCP の待ち受けを開始しました。`); }
+  const pg = /echo\s+(.+?)\s*\|\s*sudo\s+tee/.exec(sc); if (pg) vm.page = pg[1].replace(/^["']|["']$/g, '');
+  if (!notes.length) notes.push('このシミュレーターでは、nginx / apache2 のインストールと python3 -m http.server <ポート> だけが待ち受けとして反映されます。');
+  return { out: { value: [{ code: 'ProvisioningState/succeeded', displayStatus: 'Provisioning succeeded', level: 'Info', message: 'Enable succeeded: \n[stdout]\n\n[stderr]\n' }] }, notes };
+});
+def('network public-ip show', 'パブリック IP の詳細 (--query ipAddress -o tsv で IP のみ)', (s, o) => {
+  rgOf(s, o); const p = need(s.pips, o.req('name'), 'Microsoft.Network/publicIPAddresses');
+  return { out: { name: p.name, ipAddress: p.ip, sku: { name: p.sku }, publicIPAllocationMethod: 'Static', ipConfiguration: p.usedBy && { name: p.usedBy } } };
+});
+
+def('network lb create', 'ロード バランサーを作成 (パブリック / 内部)', (s, o) => {
+  const g = rgOf(s, o), n = okName(o.req('name')); notExists(s.lbs, n, 'Load balancer');
+  const sku = capWord(o.str('sku', 'Standard'), ['Basic', 'Standard', 'Gateway'], 'sku');
+  if (sku === 'Basic') fail('BasicSkuLoadBalancerRetired', 'Basic SKU のロード バランサーは 2025 年 9 月 30 日に廃止されました。Standard を使用してください。');
+  if (sku === 'Gateway') fail('NotSupported', 'Gateway Load Balancer はこのシミュレーターでは未対応です。');
+  const lb = { name: n, rg: g, sku, fe: o.str('frontend-ip-name', 'LoadBalancerFrontEnd'), pip: null, vnet: null, subnet: null, ip: null, pools: {}, probes: {}, rules: [] };
+  lb.pools[o.str('backend-pool-name', `${n}bepool`)] = [];
+  const notes = [];
+  if (o.has('vnet-name') || o.has('subnet')) {
+    const v = vnetOf(s, o.req('vnet-name')), sn = subnetOf(s, v, lastSeg(o.req('subnet')));
+    if (ENDPOINT_SUBNETS.includes(sn.name) || agwIn(s, v.name, sn.name)) fail('SubnetReservedForService', `${sn.name} は専用サブネットのため使えません。`);
+    lb.vnet = v.name; lb.subnet = sn.name; lb.ip = allocIp(s, v.name, sn, o.str('private-ip-address'));
+    notes.push(`内部ロード バランサーです。フロントエンド IP は ${sn.name} の ${lb.ip} です。`);
+  } else {
+    const pn = o.str('public-ip-address') || `${n}PublicIP`;
+    if (!s.pips[pn]) { s.pips[pn] = { name: pn, rg: g, sku: 'Standard', ip: newPip(s), usedBy: null }; notes.push(`パブリック IP ${pn} を作成しました。`); }
+    lb.pip = takePip(s, pn, n);
+    notes.push(`パブリック ロード バランサーです。フロントエンド IP は ${s.pips[lb.pip].ip} です。`);
+  }
+  notes.push('次に正常性プローブ・負荷分散規則を作り、バックエンド プールに NIC を追加します。');
+  s.lbs[n] = lb;
+  return { out: { loadBalancer: { name: n, sku: { name: sku }, frontendIPConfigurations: [{ name: lb.fe, privateIPAddress: lb.ip, publicIPAddress: lb.pip && { name: lb.pip } }], backendAddressPools: Object.keys(lb.pools).map(name => ({ name })), provisioningState: 'Succeeded' } }, notes };
+});
+const lbOf = (s, o) => need(s.lbs, o.req('lb-name'), 'Microsoft.Network/loadBalancers');
+def('network lb probe create', '正常性プローブを追加', (s, o) => {
+  rgOf(s, o); const lb = lbOf(s, o), n = okName(o.req('name'));
+  if (lb.probes[n]) fail('ResourceAlreadyExists', `プローブ ${n} は既に存在します。`);
+  const protocol = capWord(o.req('protocol'), ['Tcp', 'Http', 'Https'], 'protocol'), port = +o.req('port');
+  if (!(port >= 1 && port <= 65535)) fail('InvalidArgumentValue', '--port は 1〜65535 です。');
+  const path = o.str('path');
+  if (protocol !== 'Tcp' && !path) fail('MissingArgument', 'HTTP / HTTPS プローブには --path (例: /) が必要です。');
+  lb.probes[n] = { protocol, port, path: protocol === 'Tcp' ? null : path, interval: +o.str('interval', '5') };
+  return { out: { name: n, protocol, port, requestPath: lb.probes[n].path, intervalInSeconds: lb.probes[n].interval },
+    notes: ['プローブは 168.63.129.16 (サービス タグ AzureLoadBalancer) から届きます。NSG でこれを拒否するとバックエンドが異常と判定されます。'] };
+});
+def('network lb rule create', '負荷分散規則を追加', (s, o) => {
+  rgOf(s, o); const lb = lbOf(s, o), n = okName(o.req('name'));
+  if (lb.rules.some(r => r.name === n)) fail('ResourceAlreadyExists', `規則 ${n} は既に存在します。`);
+  const protocol = capWord(o.req('protocol'), ['Tcp', 'Udp', 'All'], 'protocol'), fport = +o.req('frontend-port'), bport = +o.req('backend-port');
+  if (protocol === 'All') {
+    if (!lb.ip) fail('HaPortsRequireInternalLoadBalancer', 'HA ポート (--protocol All) は内部ロード バランサーでのみ使えます。');
+    if (fport !== 0 || bport !== 0) fail('InvalidArgumentValue', 'HA ポートでは --frontend-port 0 --backend-port 0 を指定します。');
+  } else if (!(fport >= 1 && fport <= 65534 && bport >= 1 && bport <= 65535)) fail('InvalidArgumentValue', 'ポート番号が正しくありません。');
+  const pool = o.str('backend-pool-name', Object.keys(lb.pools)[0]);
+  if (!lb.pools[pool]) fail('NotFound', `バックエンド プール ${pool} がありません。`);
+  const fe = o.str('frontend-ip-name', lb.fe); if (fe !== lb.fe) fail('NotFound', `フロントエンド IP 構成 ${fe} がありません (${lb.fe} を指定)。`);
+  const probe = o.str('probe-name'); if (probe && !lb.probes[probe]) fail('NotFound', `プローブ ${probe} がありません。`);
+  if (lb.rules.some(r => r.protocol === protocol && r.fport === fport)) fail('RuleConflict', `${protocol} ${fport} の規則が既にあります。`);
+  const rule = { name: n, protocol, fport, bport, pool, probe: probe || null, snat: !o.bool('disable-outbound-snat', false), floating: o.bool('floating-ip', false) };
+  lb.rules.push(rule);
+  const notes = [];
+  if (!probe) notes.push('正常性プローブがないため、プールのすべてのメンバーが転送先になります。');
+  if (lb.pip && rule.snat) notes.push('推奨: --disable-outbound-snat true にして、送信は送信規則や NAT Gateway で明示的に構成します。');
+  if (protocol === 'All') notes.push('HA ポート: すべてのポート・プロトコルを負荷分散します。NVA の冗長化でよく使われます。');
+  return { out: { name: n, protocol, frontendPort: fport, backendPort: bport, backendAddressPool: { name: pool }, probe: probe && { name: probe }, disableOutboundSnat: !rule.snat, loadDistribution: 'Default' }, notes };
+});
+def('network nic ip-config address-pool add', 'NIC をロード バランサーのバックエンド プールに追加', (s, o) => {
+  rgOf(s, o); const vm = vmByNic(s, o.req('nic-name')); o.req('ip-config-name');
+  const lb = lbOf(s, o), pool = o.req('address-pool'); if (!lb.pools[pool]) fail('NotFound', `バックエンド プール ${pool} がありません。`);
+  const others = poolVms(s, lb, pool).filter(v => v.name !== vm.name), vnet = lb.vnet || (others[0] && others[0].vnet);
+  if (vnet && vnet !== vm.vnet) fail('BackendPoolVnetMismatch', `バックエンド プールのメンバーは 1 つの VNet (${vnet}) に属している必要があります。`);
+  if (!lb.pools[pool].includes(vm.nic)) lb.pools[pool].push(vm.nic);
+  return { out: { name: o.str('ip-config-name'), privateIPAddress: vm.ip, loadBalancerBackendAddressPools: [{ name: pool }] }, notes: [`${pool} のメンバー: ${poolVms(s, lb, pool).map(v => v.name).join(', ')}`] };
+});
+def('network lb list', 'ロード バランサーの一覧', (s, o) => ({ out: listOut(o, Object.values(s.lbs), [['Name', l => l.name], ['Type', l => l.pip ? 'Public' : 'Internal'], ['FrontendIP', l => l.pip ? s.pips[l.pip].ip : l.ip], ['Pools', l => Object.entries(l.pools).map(([k, v]) => `${k}(${v.length})`).join(' ')], ['Rules', l => l.rules.map(r => `${r.protocol}/${r.fport}`).join(' ')]], l => ({ name: l.name, sku: { name: l.sku } })) }));
+
+const agwOf = (s, o) => need(s.agws, o.req('gateway-name'), 'Microsoft.Network/applicationGateways');
+const checkPaths = list => list.map(p => { if (!/^\/[^*]*\*?$/.test(p)) fail('InvalidPath', `パス ${p} が無効です。/ で始め、* は末尾にだけ使えます (例: /images/*)。`); return p; });
+const checkServers = list => list.map(ip => { if (N.ip(ip) === null) fail('InvalidArgumentValue', `${ip}: このシミュレーターでは --servers に IP アドレスを指定してください。`); return ip; });
+def('network application-gateway create', 'Application Gateway (v2) を作成', (s, o) => {
+  const g = rgOf(s, o), n = okName(o.req('name')); notExists(s.agws, n, 'Application gateway');
+  const sku = capWord(o.str('sku', 'Standard_v2'), ['Standard_Small', 'Standard_Medium', 'Standard_Large', 'WAF_Medium', 'WAF_Large', 'Standard_v2', 'WAF_v2'], 'sku');
+  if (!/_v2$/.test(sku)) fail('V1SkuRetired', 'v1 SKU は廃止されました。Standard_v2 か WAF_v2 を使用してください。');
+  if (sku === 'WAF_v2' && !o.has('waf-policy')) fail('MissingArgument', 'WAF_v2 には --waf-policy で WAF ポリシーを指定します。');
+  const v = vnetOf(s, o.req('vnet-name')), sn = subnetOf(s, v, lastSeg(o.req('subnet')));
+  if (ENDPOINT_SUBNETS.includes(sn.name)) fail('SubnetReservedForService', `${sn.name} は別のサービス専用のサブネットです。`);
+  if (usedIps(s, v.name, sn.name).size) fail('ApplicationGatewaySubnetCannotHaveOtherResources', `サブネット ${sn.name} には既にほかのリソースがあります。Application Gateway には専用のサブネットが必要です。`);
+  if (!o.has('priority')) fail('MissingArgument', 'v2 SKU では要求ルーティング規則の --priority (1〜20000) が必要です。');
+  const pri = +o.str('priority'); if (!(pri >= 1 && pri <= 20000)) fail('InvalidArgumentValue', '--priority は 1〜20000 です。');
+  const pn = o.req('public-ip-address');
+  if (!s.pips[pn]) s.pips[pn] = { name: pn, rg: g, sku: 'Standard', ip: newPip(s), usedBy: null };
+  const agw = { name: n, rg: g, sku, capacity: +o.str('capacity', '2'), vnet: v.name, subnet: sn.name, ip: null, pip: null, fport: +o.str('frontend-port', '80'),
+    pools: { appGatewayBackendPool: checkServers(o.list('servers') || []) }, settings: { appGatewayBackendHttpSettings: { port: +o.str('http-settings-port', '80') } },
+    rules: [{ name: 'rule1', type: 'Basic', pool: 'appGatewayBackendPool', settings: 'appGatewayBackendHttpSettings', priority: pri, pathMap: null }], pathMaps: {}, rr: 0 };
+  agw.pip = takePip(s, pn, n); agw.ip = allocIp(s, v.name, sn);
+  s.agws[n] = agw;
+  const notes = [`既定で リスナー appGatewayHttpListener (ポート ${agw.fport})・バックエンド プール appGatewayBackendPool・HTTP 設定 appGatewayBackendHttpSettings (ポート ${agw.settings.appGatewayBackendHttpSettings.port})・ルール rule1 が作られます。`, '実環境では作成に数分〜十数分かかります。'];
+  if (N.cidr(sn.prefix).len > 24) notes.push('Application Gateway v2 のサブネットは /24 が推奨です (自動スケールで最大 125 インスタンスまで増えるため)。');
+  return { out: { applicationGateway: { name: n, sku: { name: sku, tier: sku, capacity: agw.capacity }, frontendIPConfigurations: [{ publicIPAddress: { name: pn } }], backendAddressPools: [{ name: 'appGatewayBackendPool', backendAddresses: agw.pools.appGatewayBackendPool.map(ipAddress => ({ ipAddress })) }], requestRoutingRules: [{ name: 'rule1', ruleType: 'Basic', priority: pri }], provisioningState: 'Succeeded' } }, notes };
+});
+def('network application-gateway address-pool create', 'バックエンド プールを追加', (s, o) => {
+  rgOf(s, o); const agw = agwOf(s, o), n = okName(o.req('name'));
+  if (agw.pools[n]) fail('ResourceAlreadyExists', `プール ${n} は既に存在します。`);
+  agw.pools[n] = checkServers(o.list('servers') || []);
+  return { out: { name: n, backendAddresses: agw.pools[n].map(ipAddress => ({ ipAddress })) } };
+});
+def('network application-gateway url-path-map create', 'URL パス マップ (パス ベース ルーティング) を作成', (s, o) => {
+  rgOf(s, o); const agw = agwOf(s, o), n = okName(o.req('name'));
+  if (agw.pathMaps[n]) fail('ResourceAlreadyExists', `パス マップ ${n} は既に存在します。`);
+  const paths = checkPaths(o.list('paths') || fail('MissingArgument', 'the following arguments are required: --paths'));
+  const pool = o.req('address-pool'), defPool = o.str('default-address-pool', pool);
+  for (const p of [pool, defPool]) if (!agw.pools[p]) fail('NotFound', `バックエンド プール ${p} がありません。`);
+  const st = o.str('http-settings', 'appGatewayBackendHttpSettings'), dst = o.str('default-http-settings', st);
+  for (const x of [st, dst]) if (!agw.settings[x]) fail('NotFound', `HTTP 設定 ${x} がありません。`);
+  agw.pathMaps[n] = { name: n, defPool, defSettings: dst, rules: [{ name: o.str('rule-name', 'default'), paths, pool, settings: st }] };
+  return { out: { name: n, defaultBackendAddressPool: { name: defPool }, pathRules: agw.pathMaps[n].rules.map(r => ({ name: r.name, paths: r.paths, backendAddressPool: { name: r.pool } })) },
+    notes: ['パス マップを使うには、要求ルーティング規則の種類を PathBasedRouting に変更します。'] };
+});
+def('network application-gateway url-path-map rule create', 'URL パス マップにルールを追加', (s, o) => {
+  rgOf(s, o); const agw = agwOf(s, o), pm = agw.pathMaps[o.req('path-map-name')]; if (!pm) fail('NotFound', `パス マップ ${o.str('path-map-name')} がありません。`);
+  const n = okName(o.req('name')); if (pm.rules.some(r => r.name === n)) fail('ResourceAlreadyExists', `ルール ${n} は既に存在します。`);
+  const pool = o.req('address-pool'); if (!agw.pools[pool]) fail('NotFound', `バックエンド プール ${pool} がありません。`);
+  const r = { name: n, paths: checkPaths(o.list('paths') || fail('MissingArgument', 'the following arguments are required: --paths')), pool, settings: o.str('http-settings', pm.defSettings) };
+  pm.rules.push(r); return { out: { name: n, paths: r.paths, backendAddressPool: { name: pool } } };
+});
+def('network application-gateway rule update', '要求ルーティング規則を変更 (PathBasedRouting など)', (s, o) => {
+  rgOf(s, o); const agw = agwOf(s, o), r = agw.rules.find(x => x.name === o.req('name')); if (!r) fail('NotFound', `ルール ${o.str('name')} がありません。`);
+  if (o.has('rule-type')) r.type = capWord(o.str('rule-type'), ['Basic', 'PathBasedRouting'], 'rule-type');
+  if (o.has('url-path-map')) { const m = o.str('url-path-map'); if (!agw.pathMaps[m]) fail('NotFound', `パス マップ ${m} がありません。`); r.pathMap = m; }
+  if (o.has('address-pool')) { const p = o.str('address-pool'); if (!agw.pools[p]) fail('NotFound', `プール ${p} がありません。`); r.pool = p; }
+  if (o.has('priority')) r.priority = +o.str('priority');
+  if (r.type === 'PathBasedRouting' && !r.pathMap) fail('MissingArgument', 'PathBasedRouting には --url-path-map が必要です。');
+  return { out: { name: r.name, ruleType: r.type, priority: r.priority, urlPathMap: r.pathMap && { name: r.pathMap }, backendAddressPool: r.type === 'Basic' ? { name: r.pool } : null } };
+});
+def('network application-gateway show-backend-health', 'バックエンドの正常性を表示', (s, o) => {
+  rgOf(s, o); const agw = need(s.agws, o.req('name'), 'Microsoft.Network/applicationGateways');
+  const rows = Object.keys(agw.pools).flatMap(pool => agwHealth(s, agw, pool, 'appGatewayBackendHttpSettings').map(h => Object.assign({ pool }, h)));
+  return { out: listOut(o, rows, [['Pool', r => r.pool], ['Server', r => r.ip], ['Health', r => r.ok ? 'Healthy' : 'Unhealthy'], ['Detail', r => r.why]], r => ({ backendAddressPool: r.pool, address: r.ip, health: r.ok ? 'Healthy' : 'Unhealthy', healthProbeLog: r.why })) };
+});
+def('network application-gateway list', 'Application Gateway の一覧', (s, o) => ({ out: listOut(o, Object.values(s.agws), [['Name', a => a.name], ['Sku', a => a.sku], ['Subnet', a => `${a.vnet}/${a.subnet}`], ['PublicIP', a => s.pips[a.pip].ip], ['Pools', a => Object.keys(a.pools).join(' ')]], a => ({ name: a.name, sku: { name: a.sku } })) }));
+
 /* ---------- 実行 ---------- */
 const META = ['help', 'clear', 'reset', 'history'];
 function help(prefix) {
   const keys = Object.keys(C).filter(k => !prefix || k.startsWith(prefix));
-  return table(keys.map(k => ({ k, d: C[k].desc })), [['コマンド', r => 'az ' + r.k], ['説明', r => r.d]]);
+  const rows = keys.map(k => ({ k: 'az ' + k, d: C[k].desc }));
+  if (!prefix || 'curl'.startsWith(prefix)) rows.push({ k: 'curl http://<IP>/<パス>', d: 'インターネット上のクライアントから HTTP 要求を送る (シミュレーター独自)' });
+  return table(rows, [['コマンド', r => r.k], ['説明', r => r.d]]);
 }
 function substitute(s, line) {
   return line.replace(/\$\((az [^()]*)\)/g, (_, inner) => {
@@ -887,8 +1144,10 @@ function substitute(s, line) {
 }
 function run(s, line, inner) {
   const tokens = tokenize(line);
-  if (tokens[0] !== 'az') fail('CommandNotFound', `'${tokens[0]}' は使えません。コマンドは az から始めます (help で一覧)。`);
+  if (tokens[0] === 'curl') tokens.unshift('az');
+  else if (tokens[0] !== 'az') fail('CommandNotFound', `'${tokens[0]}' は使えません。コマンドは az から始めます (help で一覧)。`);
   tokens.shift();
+  if (tokens[0] === 'curl') { tokens.shift(); const lines = curl(s, tokens); if (!inner) s.events.push('curl'); return { ok: true, key: 'curl', lines }; }
   const { words, opts } = parse(tokens);
   let key = null;
   for (let i = words.length; i > 0; i--) { const k = words.slice(0, i).join(' '); if (C[k]) { key = k; break; } }
@@ -904,15 +1163,20 @@ function run(s, line, inner) {
   const r = C[key].run(s, o) || {};
   if (!inner) s.events.push(key);
   const lines = [];
-  if (o.has('query') && key !== 'vm show') lines.push(['note', '--query はこのシミュレーターでは無視されます。']);
-  const fmt = (o.str('output', 'json') || '').toLowerCase();
-  if (r.out !== undefined && fmt !== 'none') lines.push(['out', typeof r.out === 'string' ? r.out : JSON.stringify(r.out, null, 2)]);
+  const fmt = (o.str('output', 'json') || '').toLowerCase(), q = o.str('query');
+  let out = r.out;
+  if (q && key !== 'vm show') {
+    if (out && typeof out === 'object' && !Array.isArray(out) && /^[A-Za-z]+$/.test(q) && q in out) out = fmt === 'tsv' ? String(out[q]) : JSON.stringify(out[q]);
+    else lines.push(['note', '--query はこのシミュレーターでは単純なプロパティ名 (例: ipAddress, id) だけに対応しています。']);
+  }
+  if (out !== undefined && fmt !== 'none') lines.push(['out', typeof out === 'string' ? out : JSON.stringify(out, null, 2)]);
   if (r.lines) lines.push(...r.lines);
   (r.notes || []).forEach(n => lines.push(['note', n]));
   return { ok: true, key, lines };
 }
 function exec(state, line) {
   const t = JSON.parse(JSON.stringify(state));
+  for (const k of ['lbs', 'agws']) if (!t[k]) t[k] = {};
   try {
     const l = substitute(t, line.trim());
     const r = run(t, l, false);

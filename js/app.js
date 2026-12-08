@@ -125,7 +125,7 @@ function startLab(l) {
 function renderLabList() {
   const s = store.envs.lab;
   $('side').innerHTML = `<h2>ハンズオン ラボ</h2>
-<p class="meta">AZ-700 の出題範囲に沿った 7 本のラボです。az コマンドを打つと、構成図と接続テストで結果をすぐ確かめられます。実際の Azure には接続しないので、料金はかかりません。</p>
+<p class="meta">AZ-700 の出題範囲に沿った ${Labs.list.length} 本のラボです。az コマンドを打つと、構成図と接続テストで結果をすぐ確かめられます。実際の Azure には接続しないので、料金はかかりません。</p>
 <ul class="labs">${Labs.list.map(l => {
     const done = store.done[l.id], cur = s.labId === l.id && !done;
     return `<li class="${done ? 'done' : ''}"><a href="#lab-${l.n}"><span class="no">${done ? '✓' : l.n}</span><span><b>${esc(l.title)}</b><small>${esc(l.domain)} · ${l.steps.length} 手順</small></span><em>${cur ? '進行中' : '約 ' + l.minutes + ' 分'}</em></a></li>`;
@@ -170,11 +170,13 @@ const PRESETS = {
   hub: { t: 'ハブ & スポーク (ピアリング済み)', lab: 'lab4', upto: 0 },
   fw: { t: 'ハブの Firewall 経由でスポーク間通信', lab: 'lab4', upto: 9 },
   vpn: { t: 'サイト間 VPN + ゲートウェイ転送', lab: 'lab7', upto: 5 },
+  lb: { t: 'Load Balancer + Web サーバー 2 台', lab: 'lab8', upto: 9 },
+  agw: { t: 'Application Gateway (パス ベース)', lab: 'lab9', upto: 7 },
 };
 function presetCmds(p) {
   if (p.cmds) return p.cmds;
   const l = Labs.list.find(x => x.id === p.lab);
-  return [...l.pre, ...l.steps.slice(0, p.upto).flatMap(st => st.cmd.filter(c => !/test-connectivity|list|show-effective/.test(c)))];
+  return [...l.pre, ...l.steps.slice(0, p.upto).flatMap(st => st.cmd.filter(c => !/test-connectivity|list |show-effective|backend-health|^curl/.test(c)))];
 }
 function loadPreset(k) {
   const p = PRESETS[k];
@@ -236,12 +238,22 @@ function renderRes() {
     [['種類', x => x.k], ['名前', x => x.n], ['詳細', x => x.d]]);
   T('送信・管理', [...Object.values(s.nats).map(n => ({ k: 'NAT Gateway', n: n.name, d: n.pips.map(p => s.pips[p].ip).join(', ') })), ...Object.values(s.bastions).map(b => ({ k: 'Bastion', n: b.name, d: `${b.sku}${b.tunneling ? ' / トンネリング有効' : ''} / ${b.vnet}` })), ...Object.values(s.pips).map(p => ({ k: 'パブリック IP', n: p.name, d: `${p.ip} → ${p.usedBy || '未使用'}` }))],
     [['種類', x => x.k], ['名前', x => x.n], ['詳細', x => x.d]]);
+  T('ロード バランサー', Object.values(s.lbs || {}).flatMap(l => [
+      ...Object.entries(l.pools).map(([k, v]) => ({ l, a: 'プール ' + k, b: v.map(nic => nic.replace(/VMNic$/, '')).join(', ') || '(メンバーなし)' })),
+      ...Object.entries(l.probes).map(([k, p]) => ({ l, a: 'プローブ ' + k, b: `${p.protocol} ${p.port}${p.path ? ' ' + p.path : ''}` })),
+      ...l.rules.map(r => ({ l, a: '規則 ' + r.name, b: `${r.protocol} ${r.fport} → ${r.bport} / ${r.pool}${r.probe ? ' / ' + r.probe : ''}` }))]),
+    [['名前', x => `${x.l.name} (${x.l.pip ? 'パブリック ' + (s.pips[x.l.pip] || {}).ip : '内部 ' + x.l.ip})`], ['項目', x => x.a], ['内容', x => x.b]]);
+  T('Application Gateway', Object.values(s.agws || {}).flatMap(a => [
+      ...Object.entries(a.pools).map(([k, v]) => ({ a, k: 'プール ' + k, b: v.join(', ') || '(空)' })),
+      ...a.rules.map(r => ({ a, k: `ルール ${r.name} (優先度 ${r.priority})`, b: r.type === 'PathBasedRouting' ? `パス ベース: ${r.pathMap}` : `基本 → ${r.pool}` })),
+      ...Object.values(a.pathMaps).flatMap(m => [...m.rules.map(r => ({ a, k: `パス ${m.name}/${r.name}`, b: `${r.paths.join(', ')} → ${r.pool}` })), { a, k: `パス ${m.name} (既定)`, b: m.defPool }])]),
+    [['名前', x => `${x.a.name} (${x.a.sku}, ${(s.pips[x.a.pip] || {}).ip})`], ['項目', x => x.k], ['内容', x => x.b]]);
   T('プライベート DNS', Object.values(s.zones).flatMap(z => [...Object.values(z.links).map(l => ({ z: z.name, a: 'リンク ' + l.name, b: `${l.vnet}${l.reg ? ' (自動登録)' : ' (解決のみ)'}` })), ...Sim.zoneRecords(s, z).map(r => ({ z: z.name, a: 'A ' + r.name, b: r.ips.join(', ') + (r.auto ? ' (自動)' : '') }))]),
     [['ゾーン', x => x.z], ['項目', x => x.a], ['値', x => x.b]]);
   $('pane-res').innerHTML = sec.join('') || '<p class="muted">まだリソースがありません。</p>';
 }
 function renderScript() {
-  const s = env(), h = s.history.filter(c => !/^az (network watcher test-connectivity|network bastion ssh)/.test(c) || true);
+  const s = env(), h = s.history;
   const rgs = Object.keys(s.rgs);
   const text = ['#!/usr/bin/env bash', '# AZ-700 ハンズオン — シミュレーターで成功したコマンド', 'set -euo pipefail', '', ...h, '', '# 後片付け (課金を止める)', ...rgs.map(g => `# az group delete -n ${g} --yes --no-wait`)].join('\n');
   $('pane-script').innerHTML = `<div class="warn">実際の Azure で実行すると課金されます。特に Azure Firewall・VPN Gateway・Bastion は時間単位の料金が高めです。終わったらリソース グループごと削除しましょう。接続テストには VM に Network Watcher 拡張機能が必要です。</div>
